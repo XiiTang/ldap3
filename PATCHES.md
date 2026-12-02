@@ -417,3 +417,5 @@ Native regression result: revision 6a16e2def292d17ac8b637f0faf2845ba704d938,
 macOS arm64, pinned nextest runtime_driver selection with no default features:
 22 passed, exit 0. This covers the native handoff; the Boundless integration
 regressions and shared-owner checks are verified by the consuming fixup.
+
+The upstream decoder reports syntax through the nominal parser result and preserves the byte header bound separately. The fork's bounded decoder also checks depth, nodes and allocation. The typed limit reports whichever check actually refused the response. Qualification on Windows with Rust 1.97.0 at `bb4f59f` passed all 50 ldap3 and lber library tests with default features disabled (pool `rt-a490fbf1874b419c8f71c33e527e6211`).
