@@ -75,38 +75,75 @@ pub fn parse_tag_limited(
     nodes: usize,
     memory: usize,
 ) -> nom::IResult<&[u8], StructureTag> {
+    parse_tag_with_limits(i, depth, nodes, memory).map_err(|error| match error {
+        BerError::Syntax(error) => error,
+        BerError::Limit(_) => nom::Err::Failure(Error::from_error_kind(i, ErrorKind::TooLarge)),
+    })
+}
+
+/// The processing bound that refused the BER tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BerLimit {
+    Depth,
+    Nodes,
+    Allocation,
+}
+
+#[derive(Debug)]
+pub enum BerError<'a> {
+    Syntax(nom::Err<Error<&'a [u8]>>),
+    Limit(BerLimit),
+}
+
+impl<'a> From<nom::Err<Error<&'a [u8]>>> for BerError<'a> {
+    fn from(error: nom::Err<Error<&'a [u8]>>) -> Self {
+        Self::Syntax(error)
+    }
+}
+
+/// Parse with the same bounded BER decoder, retaining the limit it hit.
+pub fn parse_tag_with_limits(
+    i: &[u8],
+    depth: usize,
+    nodes: usize,
+    memory: usize,
+) -> Result<(&[u8], StructureTag), BerError<'_>> {
     parse_bounded(i, depth, &mut (nodes, memory))
 }
+
 fn parse_bounded<'a>(
     i: &'a [u8],
     depth: usize,
     budget: &mut (usize, usize),
-) -> nom::IResult<&'a [u8], StructureTag> {
-    let failed = || nom::Err::Failure(Error::from_error_kind(i, ErrorKind::TooLarge));
-    if depth == 0 {
-        return Err(failed());
-    }
-    budget.0 = budget.0.checked_sub(1).ok_or_else(failed)?;
-    budget.1 = budget
-        .1
-        .checked_sub(2 * std::mem::size_of::<StructureTag>())
-        .ok_or_else(failed)?;
+) -> Result<(&'a [u8], StructureTag), BerError<'a>> {
     let (mut i, ((class, structure, id), len)) = tuple((parse_type_header, parse_length))(i)?;
     // This LDAP BER implementation supports low-tag-number forms only.
     if id == 31 {
-        return Err(failed());
+        return Err(nom::Err::Failure(Error::from_error_kind(i, ErrorKind::TooLarge)).into());
     }
+    if depth == 0 {
+        return Err(BerError::Limit(BerLimit::Depth));
+    }
+    budget.0 = budget
+        .0
+        .checked_sub(1)
+        .ok_or(BerError::Limit(BerLimit::Nodes))?;
+    let allocation = || BerError::Limit(BerLimit::Allocation);
+    budget.1 = budget
+        .1
+        .checked_sub(2 * std::mem::size_of::<StructureTag>())
+        .ok_or_else(allocation)?;
 
     let pl: PL = match structure {
         TagStructure::Primitive => {
-            let (j, content) = take(len)(i)?;
+            let (j, content) = take::<_, _, Error<&[u8]>>(len)(i)?;
             i = j;
 
-            budget.1 = budget.1.checked_sub(content.len()).ok_or_else(failed)?;
+            budget.1 = budget.1.checked_sub(content.len()).ok_or_else(allocation)?;
             PL::P(content.to_vec())
         }
         TagStructure::Constructed => {
-            let (j, mut content) = take(len)(i)?;
+            let (j, mut content) = take::<_, _, Error<&[u8]>>(len)(i)?;
             i = j;
 
             let mut tv: Vec<StructureTag> = Vec::new();
@@ -159,6 +196,24 @@ mod test {
     use super::*;
     use crate::common::TagClass;
     use crate::structure::{PL, StructureTag};
+
+    #[test]
+    fn bounded_tree_reports_the_limit_and_keeps_high_tags_syntax_errors() {
+        let valid = b"\x30\x03\x02\x01\x00";
+        for (depth, nodes, memory, expected) in [
+            (1, 8, 1024, BerLimit::Depth),
+            (8, 1, 1024, BerLimit::Nodes),
+            (8, 8, 1, BerLimit::Allocation),
+        ] {
+            assert!(matches!(parse_tag_with_limits(valid, depth, nodes, memory),
+                Err(BerError::Limit(actual)) if actual == expected));
+        }
+        assert!(matches!(
+            parse_tag_with_limits(b"\x1f\x01\x00", 8, 8, 1024),
+            Err(BerError::Syntax(_))
+        ));
+        assert!(parse_tag_with_limits(valid, 8, 8, 1024).is_ok());
+    }
 
     #[test]
     fn test_primitive() {

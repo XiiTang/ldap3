@@ -10,7 +10,8 @@ use crate::controls_impl::{build_tag, try_parse_controls};
 use crate::search::SearchItem;
 
 use lber::common::TagClass;
-use lber::parse::parse_uint;
+pub use lber::parse::BerLimit;
+use lber::parse::{BerError, parse_uint};
 use lber::structure::{PL, StructureTag};
 use lber::structures::{ASNTag, Integer, Sequence, Tag};
 use lber::universal::Types;
@@ -90,6 +91,14 @@ impl RequestLimit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("LDAP response frame exceeds the {maximum}-byte limit")]
 pub struct ResponseFrameLimit {
+    pub maximum: usize,
+}
+
+/// A processing bound reached by the response's BER decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("LDAP response exceeds the BER {kind:?} limit of {maximum}")]
+pub struct ResponseBerLimit {
+    pub kind: BerLimit,
     pub maximum: usize,
 }
 
@@ -215,13 +224,26 @@ fn decode_inner(buf: &mut BytesMut, limits: CodecLimits) -> io::Result<Option<Ra
     if buf.len() < length {
         return Ok(None);
     }
-    let (tail, tag) = lber::parse::parse_tag_limited(
+    let (tail, tag) = lber::parse::parse_tag_with_limits(
         &buf[..length],
         limits.maximum_depth,
         limits.maximum_nodes,
         limits.maximum_allocation,
     )
-    .map_err(|_| invalid())?;
+    .map_err(|error| match error {
+        BerError::Syntax(_) => invalid(),
+        BerError::Limit(kind) => {
+            let maximum = match kind {
+                BerLimit::Depth => limits.maximum_depth,
+                BerLimit::Nodes => limits.maximum_nodes,
+                BerLimit::Allocation => limits.maximum_allocation,
+            };
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                ResponseBerLimit { kind, maximum },
+            )
+        }
+    })?;
     if !tail.is_empty() {
         return Err(invalid());
     }

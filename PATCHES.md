@@ -11,6 +11,13 @@ There is no reconnect, referral traversal, replay or implicit Unbind in this pat
 
 Changes:
 
+- **Typed BER processing refusal.** The bounded decoder distinguishes depth,
+  node count and allocation refusals from syntax errors. The LDAP response
+  decoder attaches the effective limit to its I/O error. Unsupported high-tag
+  forms remain malformed BER. Upstream's BER parser reports none of these
+  Boundless budgets. Regression:
+  `bounded_tree_reports_the_limit_and_keeps_high_tags_syntax_errors`.
+
 - `RawHandle::dispatch` reports exhausted ordinary response slots with a typed
   `OutstandingLimit` carrying `maximum_outstanding`, inside its `WouldBlock`
   error. A peer withholding final responses can otherwise retain unbounded

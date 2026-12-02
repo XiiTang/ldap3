@@ -247,7 +247,8 @@ pub use raw::{
 };
 mod protocol;
 pub use protocol::{
-    CodecLimits, LdapCodec, RawResponse, RequestLimit, RequestLimitKind, ResponseFrameLimit,
+    BerLimit, CodecLimits, LdapCodec, RawResponse, RequestLimit, RequestLimitKind,
+    ResponseBerLimit, ResponseFrameLimit,
 };
 pub mod result;
 mod search;
