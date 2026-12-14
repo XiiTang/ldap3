@@ -855,3 +855,38 @@ async fn a_response_buffered_behind_a_completed_exchange_is_delivered_by_the_nex
     ));
     drop(peer);
 }
+
+#[tokio::test]
+async fn recipient_gets_write_suppression_and_rejection_without_polling_receipts() {
+    use ldap3::RawWrite;
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (conn, mut handle, _events) = LdapConnAsync::from_stream_bounded(stream, limits()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink = || {
+        let tx = tx.clone();
+        move |result| tx.send(result).unwrap()
+    };
+    let (id, written) = handle
+        .submit_with_recipient(search(), vec![], sink())
+        .unwrap();
+    handle.forget_local(id).unwrap();
+    let (_, suppressed) = handle.forget_with_recipient(id, sink()).unwrap();
+    let (_, rejected) = handle
+        .submit_with_recipient(abandon(123), vec![], sink())
+        .unwrap();
+    let mut barrier = handle.submit(delete(), vec![]).unwrap();
+    let driver = tokio::spawn(conn.drive());
+    barrier.written().await.unwrap();
+    assert_eq!(request(&mut peer).await[2], id as u8);
+    assert_eq!(request(&mut peer).await[2], barrier.id as u8);
+    assert_eq!(rx.try_recv().unwrap().unwrap(), RawWrite::Written);
+    assert_eq!(rx.try_recv().unwrap().unwrap(), RawWrite::NoSend);
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(written.was_dispatched());
+    assert!(!suppressed.was_dispatched() && !rejected.was_dispatched());
+    driver.abort();
+    let _ = driver.await;
+}

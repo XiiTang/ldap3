@@ -227,11 +227,32 @@ impl Kind {
         }
     }
 }
+enum WriteRecipient {
+    Receipt(oneshot::Sender<io::Result<RawWrite>>),
+    Callback(Box<dyn FnOnce(io::Result<RawWrite>) + Send>),
+}
+impl WriteRecipient {
+    fn send(self, result: io::Result<RawWrite>) {
+        match self {
+            Self::Receipt(tx) => {
+                let _ = tx.send(result);
+            }
+            Self::Callback(callback) => callback(result),
+        }
+    }
+}
+impl Drop for RawOperation {
+    fn drop(&mut self) {
+        if let Some(WriteRecipient::Callback(callback)) = self.written.take() {
+            callback(Err(closed()));
+        }
+    }
+}
 pub(crate) struct RawOperation {
     pub kind: Kind,
     lease: Arc<Lease>,
     _memory: OwnedSemaphorePermit,
-    written: Option<oneshot::Sender<io::Result<RawWrite>>>,
+    written: Option<WriteRecipient>,
     dispatched: Arc<AtomicBool>,
 }
 impl std::fmt::Debug for RawOperation {
@@ -370,13 +391,13 @@ impl Driver {
         };
         // The callback may call the handle again; never hold tracking here.
         if no_send && let Some(reply) = op.written.take() {
-            let _ = reply.send(Ok(RawWrite::NoSend));
+            reply.send(Ok(RawWrite::NoSend));
         }
         Ok(!no_send)
     }
     pub fn rejected(op: &mut RawOperation, error: io::Error) {
         if let Some(reply) = op.written.take() {
-            let _ = reply.send(Err(error));
+            reply.send(Err(error));
         }
     }
     pub fn started(op: &RawOperation) {
@@ -397,7 +418,7 @@ impl Driver {
             }
         }
         if let Some(reply) = op.written.take() {
-            let _ = reply.send(Ok(RawWrite::Written));
+            reply.send(Ok(RawWrite::Written));
         }
     }
     pub fn response_delivered(&mut self, id: RequestId) {
@@ -575,9 +596,65 @@ impl RawHandle {
         operation: StructureTag,
         controls: Vec<crate::controls::RawControl>,
     ) -> io::Result<RawDispatch> {
+        let (written, receipt) = oneshot::channel();
+        let (id, status) =
+            self.dispatch_to(kind, operation, controls, WriteRecipient::Receipt(written))?;
+        Ok(RawDispatch {
+            id,
+            written: receipt,
+            dispatched: status.0,
+        })
+    }
+    /// Like submit, delivering the write result directly on the driver or on
+    /// writer loss. The recipient must not block and may run before return.
+    /// An admission error leaves no callback outstanding and never invokes it.
+    pub fn submit_with_recipient(
+        &mut self,
+        operation: StructureTag,
+        controls: Vec<crate::controls::RawControl>,
+        recipient: impl FnOnce(io::Result<RawWrite>) + Send + 'static,
+    ) -> io::Result<(RequestId, DispatchStatus)> {
+        self.dispatch_to(
+            Kind::from_tag(&operation)?,
+            operation,
+            controls,
+            WriteRecipient::Callback(Box::new(recipient)),
+        )
+    }
+    /// Like forget, with the delivery contract of [Self::submit_with_recipient].
+    pub fn forget_with_recipient(
+        &mut self,
+        search: RequestId,
+        recipient: impl FnOnce(io::Result<RawWrite>) + Send + 'static,
+    ) -> io::Result<(RequestId, DispatchStatus)> {
+        let operation = crate::asn1::ASNTag::into_structure(crate::requests::abandon(search));
+        Kind::from_tag(&operation)?;
+        self.dispatch_to(
+            Kind::Forget(search),
+            operation,
+            vec![],
+            WriteRecipient::Callback(Box::new(recipient)),
+        )
+    }
+    fn dispatch_to(
+        &mut self,
+        kind: Kind,
+        operation: StructureTag,
+        controls: Vec<crate::controls::RawControl>,
+        written: WriteRecipient,
+    ) -> io::Result<(RequestId, DispatchStatus)> {
         if self.ldap.tx.is_closed() {
             return Err(closed());
         }
+        self.enqueue(kind, operation, controls, written)
+    }
+    fn enqueue(
+        &mut self,
+        kind: Kind,
+        operation: StructureTag,
+        controls: Vec<crate::controls::RawControl>,
+        written: WriteRecipient,
+    ) -> io::Result<(RequestId, DispatchStatus)> {
         let size = crate::protocol::request_allocation(&operation, &controls, self.limits.codec)?;
         let memory = self
             .requests
@@ -616,7 +693,6 @@ impl RawHandle {
                 },
             );
         }
-        let (written, receipt) = oneshot::channel();
         let dispatched = Arc::new(AtomicBool::new(false));
         let raw = RawOperation {
             kind,
@@ -626,26 +702,18 @@ impl RawHandle {
             dispatched: dispatched.clone(),
         };
         let (reply, _) = oneshot::channel();
-        if self
-            .ldap
-            .tx
-            .send((
-                id,
-                LdapOp::Raw(Box::new(raw)),
-                Tag::StructureTag(operation),
-                Some(controls),
-                reply,
-            ))
-            .is_err()
-        {
+        if let Err(mpsc::error::SendError((_, LdapOp::Raw(mut unsent), ..))) = self.ldap.tx.send((
+            id,
+            LdapOp::Raw(Box::new(raw)),
+            Tag::StructureTag(operation),
+            Some(controls),
+            reply,
+        )) {
+            unsent.written.take();
             self.tracking.lock().expect("LDAP tracking").forget(id);
             return Err(closed());
         }
-        Ok(RawDispatch {
-            id,
-            written: receipt,
-            dispatched,
-        })
+        Ok((id, DispatchStatus(dispatched)))
     }
 }
 
@@ -700,7 +768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_queued_operation_keeps_its_receipt_error_and_releases_capacity() {
+    async fn recipient_and_receipt_distinguish_queue_refusal_from_accepted_loss() {
         use crate::asn1::ASNTag;
         let (stream, _peer) = tokio::io::duplex(128);
         let limits = DriverLimits {
@@ -720,7 +788,26 @@ mod tests {
             .unwrap();
         assert_eq!(handle.outstanding.available_permits(), 1);
         assert!(handle.requests.available_permits() < limits.maximum_request_bytes);
+        let delete = || crate::requests::delete(b"dc=x".to_vec()).into_structure();
+        let (tx, mut rx) = oneshot::channel();
+        let (_, status) = handle
+            .submit_with_recipient(delete(), vec![], move |r| tx.send(r).unwrap())
+            .unwrap();
         drop(conn);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!status.was_dispatched());
+        // Enter after the optimistic is_closed check with the receiver gone.
+        let op = delete();
+        let result = handle.enqueue(
+            Kind::from_tag(&op).unwrap(),
+            op,
+            vec![],
+            WriteRecipient::Callback(Box::new(|_| panic!("unsent write"))),
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
         let error = dispatch.written().await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(error.to_string(), "LDAP driver closed");
