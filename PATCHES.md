@@ -35,8 +35,10 @@ Changes:
 - Shared limits for outstanding/queued requests, retained request allocations,
   response items and retained response bytes, across handle clones. Dropping a
   dispatch receipt does not cancel or release a queued operation. A retained
-  delivered response continues to consume its byte permit. Overflow terminates
-  explicitly rather than blocking or silently losing delivery.
+  delivered response continues to consume its byte permit. A response that
+  exceeds the byte limit on its own ends the connection. For a response
+  that fits, the driver pauses reads while it waits for a queue slot and
+  enough byte permits. The writer continues independently.
 - Physical write receipts, per-dispatch status and memory reservation
   observations. The unused aggregate `RawHandle::outcome_unknown` observation
   and its otherwise unused completion-map status field were removed: only fork
