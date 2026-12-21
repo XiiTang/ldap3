@@ -26,7 +26,33 @@ fn tagnr_bits(i: (&[u8], usize)) -> nom::IResult<(&[u8], usize), u64> {
 }
 
 fn parse_type_header(i: &[u8]) -> nom::IResult<&[u8], (TagClass, TagStructure, u64)> {
-    nom::bits(tuple((class_bits, pc_bit, tagnr_bits)))(i)
+    let (i, (class, structure, id)) = nom::bits(tuple((class_bits, pc_bit, tagnr_bits)))(i)?;
+    if id < 0x1F {
+        return Ok((i, (class, structure, id)));
+    }
+    let (i, id) = parse_high_tag_number(i)?;
+    Ok((i, (class, structure, id)))
+}
+
+// High-tag-number form (X.690, 8.1.2.4): the tag number follows the identifier
+// octet in base 128, most significant digit first, with bit 8 set on every
+// octet except the last.
+fn parse_high_tag_number(mut i: &[u8]) -> nom::IResult<&[u8], u64> {
+    let mut id: u64 = 0;
+    loop {
+        let (j, byte) = number::be_u8(i)?;
+        if id > u64::MAX >> 7 {
+            return Err(nom::Err::Failure(Error::from_error_kind(
+                i,
+                ErrorKind::TooLarge,
+            )));
+        }
+        id = (id << 7) | (byte & 0x7F) as u64;
+        i = j;
+        if byte & 0x80 == 0 {
+            return Ok((i, id));
+        }
+    }
 }
 
 fn parse_length(i: &[u8]) -> nom::IResult<&[u8], usize> {
@@ -150,6 +176,65 @@ mod test {
         let tag = parse_tag(&bytes[..]);
 
         assert_eq!(tag, Ok((&rest_tag[..], result_tag)));
+    }
+
+    #[test]
+    fn test_high_tag_number() {
+        // [31] and [201] in a SEQUENCE, followed by a byte outside the tag.
+        let bytes: Vec<u8> = vec![
+            0x30, 0x08, 0x9F, 0x1F, 0x01, 0xAA, 0xBF, 0x81, 0x49, 0x00, 0xFF,
+        ];
+        let result_tag = StructureTag {
+            class: TagClass::Universal,
+            id: 16u64,
+            payload: PL::C(vec![
+                StructureTag {
+                    class: TagClass::Context,
+                    id: 31,
+                    payload: PL::P(vec![0xAA]),
+                },
+                StructureTag {
+                    class: TagClass::Context,
+                    id: 201,
+                    payload: PL::C(vec![]),
+                },
+            ]),
+        };
+        let rest_tag: Vec<u8> = vec![0xFF];
+
+        let tag = parse_tag(&bytes[..]);
+
+        assert_eq!(tag, Ok((&rest_tag[..], result_tag)));
+    }
+
+    #[test]
+    fn test_high_tag_number_round_trip() {
+        for id in [31u64, 127, 128, 16383, 16384, 300_000, u64::MAX] {
+            let tag = StructureTag {
+                class: TagClass::Application,
+                id,
+                payload: PL::P(vec![1]),
+            };
+            let mut buf = bytes::BytesMut::new();
+            crate::write::encode_into(&mut buf, tag.clone()).unwrap();
+
+            assert_eq!(parse_tag(&buf[..]), Ok((&[][..], tag)));
+        }
+    }
+
+    #[test]
+    fn test_high_tag_number_incomplete_or_too_large() {
+        assert!(matches!(
+            parse_tag(&[0x9F, 0x81][..]),
+            Err(nom::Err::Incomplete(_))
+        ));
+        let mut too_large = vec![0x9F];
+        too_large.extend([0xFF; 10]);
+        too_large.extend([0x7F, 0x00]);
+        assert!(matches!(
+            parse_tag(&too_large[..]),
+            Err(nom::Err::Failure(_))
+        ));
     }
 
     #[test]
