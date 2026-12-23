@@ -23,7 +23,6 @@ fn malformed_peer_envelopes_and_controls_fail_without_panicking_or_consuming() {
         &[0x30, 0][..],
         &[0x30, 3, 2, 1, 1],
         &[0x30, 5, 2, 1, 0xff, 0x61, 0],
-        &[0x30, 7, 2, 1, 1, 0x61, 0, 4, 0],
         // Empty BOOLEAN inside a response control.
         &[
             0x30, 16, 2, 1, 1, 0x61, 0, 0xa0, 9, 0x30, 7, 4, 3, b'1', b'.', b'2', 1, 0,
@@ -311,4 +310,116 @@ fn ad_notice_response_name_is_normalized_without_changing_received_bytes() {
     );
     assert!(response.controls.is_empty());
     assert!(input.is_empty());
+}
+
+fn delete_with_extensions(operation: &[u8], controls: &[u8], message: &[u8]) -> BytesMut {
+    let mut wire = vec![
+        0x30,
+        0,
+        2,
+        1,
+        1,
+        0x6b,
+        7 + operation.len() as u8,
+        10,
+        1,
+        0,
+        4,
+        0,
+        4,
+        0,
+    ];
+    wire.extend(operation);
+    if !controls.is_empty() {
+        wire.extend([
+            0xa0,
+            7 + controls.len() as u8,
+            0x30,
+            5 + controls.len() as u8,
+            4,
+            3,
+            b'1',
+            b'.',
+            b'2',
+        ]);
+        wire.extend(controls);
+    }
+    wire.extend(message);
+    wire[1] = (wire.len() - 2) as u8;
+    BytesMut::from(&wire[..])
+}
+
+#[test]
+fn message_extensions_leave_optional_controls_in_place() {
+    for suffix in [&[4, 0][..], &[0x82, 0], &[0x51, 0], &[0x9f, 31, 0]] {
+        for control in [&[][..], &[4, 1, 42]] {
+            let mut wire = delete_with_extensions(&[], control, suffix);
+            let mut codec = LdapCodec::new(CodecLimits::default()).unwrap();
+            let raw = wire.clone();
+            let reply = codec.decode(&mut wire).unwrap().unwrap();
+            assert_eq!(reply.raw, raw);
+            assert!(wire.is_empty());
+            assert_eq!(reply.operation.id, 11);
+            assert_eq!(reply.controls.len(), usize::from(!control.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn control_extensions_follow_the_last_present_field() {
+    for fields in [&[][..], &[1, 1, 255], &[4, 1, 42], &[1, 1, 255, 4, 1, 42]] {
+        for extension in [&[0x84, 0][..], &[0x9f, 31, 0]] {
+            let mut wire = delete_with_extensions(&[], &[fields, extension].concat(), &[]);
+            let mut codec = LdapCodec::new(CodecLimits::default()).unwrap();
+            let reply = codec.decode(&mut wire).unwrap().unwrap();
+            let control = &reply.controls[0].1;
+            assert_eq!(control.ctype, "1.2");
+            assert_eq!(control.crit, fields.starts_with(&[1]));
+            assert_eq!(control.val, fields.ends_with(&[42]).then(|| vec![42]));
+        }
+    }
+}
+
+#[test]
+fn extensions_do_not_hide_invalid_framing_or_known_fields() {
+    for mut wire in [
+        delete_with_extensions(&[], &[], &[0x80, 0]),
+        delete_with_extensions(&[], &[], &[0xa0, 0, 0xa0, 0]),
+        delete_with_extensions(&[], &[1, 0], &[]),
+        delete_with_extensions(&[], &[1, 1, 255, 1, 1, 255], &[]),
+        delete_with_extensions(&[], &[4, 0, 4, 0], &[]),
+        delete_with_extensions(&[], &[0x24, 0], &[]),
+        delete_with_extensions(&[], &[0x82, 1], &[]),
+        delete_with_extensions(&[0x9f, 31, 1], &[], &[]),
+        delete_with_extensions(&[], &[], &[0x9f, 0x81]),
+    ] {
+        let raw = wire.clone();
+        let mut codec = LdapCodec::new(CodecLimits::default()).unwrap();
+        assert!(codec.decode(&mut wire).is_err(), "{raw:?}");
+        assert_eq!(wire, raw);
+    }
+}
+
+#[test]
+fn repeated_envelope_fields_never_displace_or_shadow_a_result() {
+    let controls = &[0xa0, 7, 0x30, 5, 4, 3, b'1', b'.', b'2'][..];
+    let extension = &[0x82, 0][..];
+    let refusal = &[0x6b, 7, 10, 1, 52, 4, 0, 4, 0][..];
+    for prefix in [
+        &[][..],
+        extension,
+        controls,
+        &[controls, extension].concat(),
+    ] {
+        for extra in [&[2, 1, 2][..], refusal, &[0x42, 0], controls] {
+            if prefix.is_empty() && extra == controls {
+                continue; // The first controls field belongs here.
+            }
+            let mut wire = delete_with_extensions(&[], &[], &[prefix, extra].concat());
+            let raw = wire.clone();
+            let mut codec = LdapCodec::new(CodecLimits::default()).unwrap();
+            assert!(codec.decode(&mut wire).is_err(), "{raw:?}");
+            assert_eq!(wire, raw);
+        }
+    }
 }

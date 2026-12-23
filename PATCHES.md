@@ -13,10 +13,10 @@ Changes:
 
 - **Typed BER processing refusal.** The bounded decoder distinguishes depth,
   node count and allocation refusals from syntax errors. The LDAP response
-  decoder attaches the effective limit to its I/O error. Unsupported high-tag
+  decoder attaches the effective limit to its I/O error. Nonminimal high-tag
   forms remain malformed BER. Upstream's BER parser reports none of these
   Boundless budgets. Regression:
-  `bounded_tree_reports_the_limit_and_keeps_high_tags_syntax_errors`.
+  `bounded_tree_reports_the_limit_and_rejects_nonminimal_tags`.
 
 - `RawHandle::dispatch` reports exhausted ordinary response slots with a typed
   `OutstandingLimit` carrying `maximum_outstanding`, inside its `WouldBlock`
@@ -180,7 +180,7 @@ and unaffected outstanding-search coverage.
 
 Review follow-up: `protocol::tests::response_footprint_refusals_keep_the_allocation_error_and_cause`
 checks the response's ordinary `InvalidInput` allocation error and its cause for
-unsupported tags and excessive depth. Request regressions continue to assert the
+excessive depth. Request regressions continue to assert the
 typed codec refusals; only the response accounting boundary restores its previous
 error after the shared count stops.
 
@@ -206,7 +206,7 @@ by ignoring it. The bounded decoder ports that workaround only for message ID
 zero's known Notice-of-Disconnection OID, moving the existing parsed tag into
 the ExtendedResponse so the caller can recognize the peer end. This minimal
 difference preserves exact raw bytes and the fork's required strict controls
-and allocation limits; ordinary trailing fields still use try_parse_controls.
+and allocation limits; the controls field still uses try_parse_controls.
 Message-ID allocation/reuse is unchanged; the retained difference is documented below.
 
 Regressions: `dropping_the_last_handle_ends_the_driver_and_transport`,
@@ -440,3 +440,34 @@ slot or byte permit and check that Abandon of the second completed delete
 is suppressed before testing write progress, permit release or cancellation.
 This replaces elapsed-time guesses in the fork's tests for Boundless #1916.
 Upstream v0.12.1 has no bounded driver. Runtime behavior is unchanged.
+
+## LDAP response extensions (Boundless #2372)
+
+RFC 4511 §4 requires ignoring unknown trailing SEQUENCE components. In
+0.12.1 the envelope is read backwards, so an extension can displace the
+operation. Our bounded decoder already reads forwards but rejected the
+extension as malformed controls or excess fields. In src/protocol.rs and
+src/controls_impl.rs consume the optional known fields in order and ignore
+only unknown trailing tags. Keep rejecting malformed, repeated or misplaced
+controls, criticality and value. The AD Notice adjustment stays first.
+Reject another message ID or any known protocolOp tag anywhere in the
+tail, including after controls or an extension. Otherwise setup could
+accept a successful Bind or StartTLS response and discard a conflicting
+refusal. repeated_envelope_fields_never_displace_or_shadow_a_result checks
+the error and unchanged input. Unknown application tags remain extensible.
+
+Separately, upstream lber 0.5.1 reads only the low five tag bits and mistakes
+a following tag digit for the length. Our bounded parser explicitly refused
+high tags. Decode the X.690 §8.1.2.4 identifier before reading the length,
+retaining the u64 representation and the existing tree budgets. Invalid
+identifiers and framing still fail before the frame is consumed.
+
+Boundless ldap::response needs the known result and controls even when the
+message, Control or operation has extensions. The runtime_codec extension
+tests use complete DeleteResponses. The lber test_high_tag_number cases
+cover nested tags, round trips, overflow, truncation and nonminimal forms.
+The shared footprint walk applies its single-octet identifier limit and
+wire sizing only to requests. For received operations the raw frame already
+supplies the wire size. Count the retained tree including extension fields,
+as checked by high_tag_in_a_delete_response_is_charged_after_decode.
+Reassess both changes with the next ldap3 or lber release.

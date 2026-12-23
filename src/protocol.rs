@@ -287,11 +287,20 @@ fn decode_inner(buf: &mut BytesMut, limits: CodecLimits) -> io::Result<Option<Ra
         fields.push(trailing.take().expect("checked AD responseName"));
         trailing = tags.next();
     }
-    let controls = trailing
+    let mut rest = trailing.into_iter().chain(tags).peekable();
+    let controls = rest
+        .next_if(|field| field.class == TagClass::Context && field.id == 0)
         .map(try_parse_controls)
         .transpose()?
         .unwrap_or_default();
-    if tags.next().is_some() {
+    // RFC 4511 §4 only permits unrecognized trailing tags. Check all
+    // LDAPMessage members, including the protocolOp alternatives (§4.1.1).
+    if rest.any(|field| match field.class {
+        TagClass::Universal => field.id == Types::Integer as u64,
+        TagClass::Application => matches!(field.id, 0..=16 | 19 | 23..=25),
+        TagClass::Context => field.id == 0,
+        _ => false,
+    }) {
         return Err(invalid());
     }
     let raw = Bytes::copy_from_slice(&buf[..length]);
@@ -453,7 +462,7 @@ fn too_large() -> io::Error {
 fn add(a: usize, b: usize) -> io::Result<usize> {
     a.checked_add(b).ok_or_else(too_large)
 }
-fn footprint(
+fn footprint<const REQUEST: bool>(
     tag: &StructureTag,
     depth: usize,
     nodes: &mut usize,
@@ -462,7 +471,7 @@ fn footprint(
     if depth > limits.maximum_depth {
         return Err(request_limit(RequestLimitKind::Depth, limits.maximum_depth).error(None));
     }
-    if tag.id >= 31 {
+    if REQUEST && tag.id >= 31 {
         return Err(request_limit(RequestLimitKind::Tag, 30).error(usize::try_from(tag.id).ok()));
     }
     *nodes = nodes
@@ -480,7 +489,7 @@ fn footprint(
             let mut memory =
                 retained.mul(children.capacity(), std::mem::size_of::<StructureTag>())?;
             for child in children {
-                let (wire, heap) = footprint(child, depth + 1, nodes, limits)?;
+                let (wire, heap) = footprint::<REQUEST>(child, depth + 1, nodes, limits)?;
                 payload = frame.add(payload, wire)?;
                 memory = retained.add(memory, heap)?;
             }
@@ -490,7 +499,7 @@ fn footprint(
     if memory > limits.maximum_allocation {
         return Err(retained.error(Some(memory)));
     }
-    Ok((frame.tlv(payload)?, memory))
+    Ok((if REQUEST { frame.tlv(payload)? } else { 0 }, memory))
 }
 pub(crate) fn request_allocation(
     operation: &StructureTag,
@@ -498,7 +507,7 @@ pub(crate) fn request_allocation(
     limits: CodecLimits,
 ) -> io::Result<usize> {
     let mut nodes = limits.maximum_nodes;
-    let (operation_wire, mut memory) = footprint(operation, 1, &mut nodes, limits)?;
+    let (operation_wire, mut memory) = footprint::<true>(operation, 1, &mut nodes, limits)?;
     let allocation = request_limit(RequestLimitKind::TotalAllocation, limits.maximum_allocation);
     let frame = request_limit(RequestLimitKind::Frame, limits.maximum_frame);
     // Include the operation, envelope, request bookkeeping and temporary encoder nodes.
@@ -560,7 +569,9 @@ impl RawResponse {
     }
     pub(crate) fn allocation_bytes(&self) -> io::Result<usize> {
         let mut nodes = usize::MAX;
-        let (_, heap) = footprint(
+        // The received frame already supplies its wire length. Only request
+        // sizing assumes a single-octet identifier.
+        let (_, heap) = footprint::<false>(
             &self.operation,
             1,
             &mut nodes,
@@ -599,9 +610,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_tag_in_a_delete_response_is_charged_after_decode() {
+        let mut codec = LdapCodec::new(CodecLimits::default()).unwrap();
+        let mut frame = BytesMut::from(
+            &[
+                0x30, 16, 2, 1, 1, 0x6b, 11, 10, 1, 0, 4, 0, 4, 0, 0x9f, 31, 1, 42,
+            ][..],
+        );
+        let reply = codec.decode(&mut frame).unwrap().unwrap();
+        let PL::C(fields) = &reply.operation.payload else {
+            unreachable!()
+        };
+        let minimum = std::mem::size_of::<RawResponse>()
+            + reply.raw.len()
+            + fields.capacity() * std::mem::size_of::<StructureTag>()
+            + 2;
+        assert!(reply.allocation_bytes().unwrap() >= minimum);
+    }
+
+    #[test]
     fn response_footprint_refusals_keep_the_allocation_error_and_cause() {
-        let mut unsupported = crate::requests::unbind().into_structure();
-        unsupported.id = 31;
         let mut deep = crate::requests::unbind().into_structure();
         for _ in 0..128 {
             deep = StructureTag {
@@ -609,20 +637,19 @@ mod tests {
                 ..crate::requests::unbind().into_structure()
             };
         }
-        for operation in [unsupported, deep] {
-            let response = RawResponse {
-                id: 1,
-                operation,
-                controls: vec![],
-                raw: Bytes::new(),
-            };
-            let error = response.allocation_bytes().unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(error.to_string(), "LDAP allocation or frame limit exceeded");
-            assert_eq!(
-                error.get_ref().unwrap().to_string(),
-                "LDAP allocation or frame limit exceeded",
-            );
-        }
+
+        let response = RawResponse {
+            id: 1,
+            operation: deep,
+            controls: vec![],
+            raw: Bytes::new(),
+        };
+        let error = response.allocation_bytes().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "LDAP allocation or frame limit exceeded");
+        assert_eq!(
+            error.get_ref().unwrap().to_string(),
+            "LDAP allocation or frame limit exceeded",
+        );
     }
 }

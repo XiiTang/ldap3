@@ -218,33 +218,37 @@ pub(crate) fn try_parse_controls(t: StructureTag) -> std::io::Result<Vec<Control
         if ctrl.class != TagClass::Universal || ctrl.id != Types::Sequence as u64 {
             return Err(malformed());
         }
-        let mut components = ctrl.expect_constructed().ok_or_else(malformed)?.into_iter();
+        let mut components = ctrl
+            .expect_constructed()
+            .ok_or_else(malformed)?
+            .into_iter()
+            .peekable();
         let ctype = components.next().ok_or_else(malformed)?;
         if ctype.class != TagClass::Universal || ctype.id != Types::OctetString as u64 {
             return Err(malformed());
         }
         let ctype = String::from_utf8(ctype.expect_primitive().ok_or_else(malformed)?)
             .map_err(|_| malformed())?;
-        let next = components.next();
-        let (crit, value) = match next {
-            Some(c) if c.class == TagClass::Universal && c.id == Types::Boolean as u64 => {
-                let v = c.expect_primitive().ok_or_else(malformed)?;
-                if v.len() != 1 {
-                    return Err(malformed());
-                }
-                (v[0] != 0, components.next())
+        let crit = if let Some(c) =
+            components.next_if(|c| c.class == TagClass::Universal && c.id == Types::Boolean as u64)
+        {
+            let v = c.expect_primitive().ok_or_else(malformed)?;
+            if v.len() != 1 {
+                return Err(malformed());
             }
-            v => (false, v),
+            v[0] != 0
+        } else {
+            false
         };
-        let val = value
-            .map(|v| {
-                if v.class != TagClass::Universal || v.id != Types::OctetString as u64 {
-                    return Err(malformed());
-                }
-                v.expect_primitive().ok_or_else(malformed)
-            })
+        let val = components
+            .next_if(|v| v.class == TagClass::Universal && v.id == Types::OctetString as u64)
+            .map(|v| v.expect_primitive().ok_or_else(malformed))
             .transpose()?;
-        if components.next().is_some() {
+        // Only unknown tags may extend the Control after its known fields.
+        if components.any(|v| {
+            v.class == TagClass::Universal
+                && (v.id == Types::Boolean as u64 || v.id == Types::OctetString as u64)
+        }) {
             return Err(malformed());
         }
         let known_type = CONTROLS.get(&*ctype).copied();
