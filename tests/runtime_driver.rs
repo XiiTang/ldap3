@@ -160,33 +160,63 @@ async fn mismatched_operation_closes_driver_without_delivering_a_false_result() 
     assert!(driver.await.unwrap().is_err());
     assert!(events.recv().await.is_none());
 }
+// The duplex holds exactly one 14-byte reply. Starting the next frame
+// requires the reader to have taken bytes from this one. Abandon then
+// distinguishes a decoded completion from a read that only took a prefix.
+// The caller still holds the first response or its queue slot throughout.
+async fn blocked_reply(
+    peer: &mut tokio::io::DuplexStream,
+    handle: &mut ldap3::RawHandle,
+    id: ldap3::RequestId,
+) {
+    reply(peer, id as u8, 0x6b).await;
+    peer.write_all(&[0x30]).await.unwrap();
+    let mut probe = handle.submit(abandon(id as u8), vec![]).unwrap();
+    assert_eq!(probe.written().await.unwrap(), ldap3::RawWrite::NoSend);
+    assert!(!probe.was_dispatched());
+}
+
 #[tokio::test]
 async fn full_delivery_queue_backpressures_reads_but_keeps_abandon_writes_live() {
-    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (stream, mut peer) = tokio::io::duplex(14);
     let mut limits = limits();
     limits.maximum_response_items = 1;
     limits.maximum_outstanding = 3;
     let (conn, mut handle, mut events) =
         LdapConnAsync::from_stream_bounded(stream, limits).unwrap();
-    let driver = tokio::spawn(conn.drive());
-    let first = handle.submit(delete(), vec![]).unwrap();
-    let second = handle.submit(delete(), vec![]).unwrap();
-    request(&mut peer).await;
-    request(&mut peer).await;
-    reply(&mut peer, first.id as u8, 0x6b).await;
-    reply(&mut peer, second.id as u8, 0x6b).await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert!(!driver.is_finished());
-    let third = handle.submit(delete(), vec![]).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), request(&mut peer))
-        .await
-        .unwrap();
-    let mut cancel = handle.submit(abandon(third.id as u8), vec![]).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(1), request(&mut peer))
-        .await
-        .unwrap();
-    cancel.written().await.unwrap();
-    reply(&mut peer, third.id as u8, 0x6b).await;
+    let mut driver = Box::pin(conn.drive());
+    let exchange = async {
+        let first = handle.submit(delete(), vec![]).unwrap();
+        let second = handle.submit(delete(), vec![]).unwrap();
+        request(&mut peer).await;
+        request(&mut peer).await;
+        reply(&mut peer, first.id as u8, 0x6b).await;
+        blocked_reply(&mut peer, &mut handle, second.id).await;
+
+        let third = handle.submit(delete(), vec![]).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), request(&mut peer))
+            .await
+            .unwrap();
+        let mut cancel = handle.submit(abandon(third.id as u8), vec![]).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), request(&mut peer))
+            .await
+            .unwrap();
+        cancel.written().await.unwrap();
+        // Complete the frame started by blocked_reply.
+        peer.write_all(&[12, 2, 1, third.id as u8, 0x6b, 7, 10, 1, 0, 4, 0, 4, 0])
+            .await
+            .unwrap();
+        (first, second, third)
+    };
+    let (first, second, third) = tokio::select! {
+        result = &mut driver => panic!("driver stopped: {result:?}"),
+        ids = exchange => ids,
+    };
+    // Give the driver a full turn with the third frame ready. Until the
+    // first event leaves the queue even one more byte must not fit.
+    assert!(futures::poll!(&mut driver).is_pending());
+    assert!(futures::poll!(std::pin::pin!(peer.write(&[0x30]))).is_pending());
+    let driver = tokio::spawn(driver);
     assert_eq!(events.recv().await.unwrap().response.id, first.id);
     assert_eq!(events.recv().await.unwrap().response.id, second.id);
     let event = events.recv().await.unwrap();
@@ -209,7 +239,7 @@ async fn request_byte_limit_is_shared_and_precedes_queue_and_id_allocation() {
 
 #[tokio::test]
 async fn delivered_but_retained_responses_keep_their_byte_permits() {
-    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (stream, mut peer) = tokio::io::duplex(14);
     let mut limits = limits();
     limits.maximum_response_bytes = 500;
     let (conn, mut handle, mut events) =
@@ -221,12 +251,8 @@ async fn delivered_but_retained_responses_keep_their_byte_permits() {
     let retained = events.recv().await.unwrap();
     let second = handle.submit(delete(), vec![]).unwrap();
     request(&mut peer).await;
-    reply(&mut peer, second.id as u8, 0x6b).await;
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), events.recv())
-            .await
-            .is_err()
-    );
+    blocked_reply(&mut peer, &mut handle, second.id).await;
+    assert!(futures::poll!(std::pin::pin!(events.recv())).is_pending());
     assert!(!driver.is_finished());
     drop(retained);
     assert_eq!(events.recv().await.unwrap().response.id, second.id);
@@ -332,7 +358,7 @@ async fn sasl_handoff_preserves_coalesced_security_frames_without_ber_decoding()
 
 #[tokio::test]
 async fn cancellation_drops_a_capacity_blocked_driver_and_its_transport() {
-    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (stream, mut peer) = tokio::io::duplex(14);
     let mut limits = limits();
     limits.maximum_response_items = 1;
     let (conn, mut handle, _events) = LdapConnAsync::from_stream_bounded(stream, limits).unwrap();
@@ -342,8 +368,7 @@ async fn cancellation_drops_a_capacity_blocked_driver_and_its_transport() {
     request(&mut peer).await;
     request(&mut peer).await;
     reply(&mut peer, first.id as u8, 0x6b).await;
-    reply(&mut peer, second.id as u8, 0x6b).await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    blocked_reply(&mut peer, &mut handle, second.id).await;
     driver.abort();
     assert!(driver.await.unwrap_err().is_cancelled());
     let mut byte = [0];

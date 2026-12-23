@@ -434,3 +434,9 @@ unsent recipient before releasing the operation. No retry or timeout changes.
 The `recipient` tests in `src/raw.rs` and `tests/runtime_driver.rs` cover
 refusal versus accepted writer loss, capacity return, flush, suppression,
 rejection and dispatch status with no receipt polling.
+
+The Runtime LDAP pause tests in `tests/runtime_driver.rs` hold the queue
+slot or byte permit and check that Abandon of the second completed delete
+is suppressed before testing write progress, permit release or cancellation.
+This replaces elapsed-time guesses in the fork's tests for Boundless #1916.
+Upstream v0.12.1 has no bounded driver. Runtime behavior is unchanged.
