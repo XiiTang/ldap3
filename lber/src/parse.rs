@@ -36,11 +36,19 @@ fn parse_type_header(i: &[u8]) -> nom::IResult<&[u8], (TagClass, TagStructure, u
 
 // High-tag-number form (X.690, 8.1.2.4): the tag number follows the identifier
 // octet in base 128, most significant digit first, with bit 8 set on every
-// octet except the last.
+// octet except the last. The first of these octets must not have a zero
+// value, and the tag number must not fit the low-tag-number form (0 to 30).
 fn parse_high_tag_number(mut i: &[u8]) -> nom::IResult<&[u8], u64> {
+    let start = i;
     let mut id: u64 = 0;
     loop {
         let (j, byte) = number::be_u8(i)?;
+        if i.len() == start.len() && byte & 0x7F == 0 {
+            return Err(nom::Err::Failure(Error::from_error_kind(
+                i,
+                ErrorKind::Verify,
+            )));
+        }
         if id > u64::MAX >> 7 {
             return Err(nom::Err::Failure(Error::from_error_kind(
                 i,
@@ -50,6 +58,12 @@ fn parse_high_tag_number(mut i: &[u8]) -> nom::IResult<&[u8], u64> {
         id = (id << 7) | (byte & 0x7F) as u64;
         i = j;
         if byte & 0x80 == 0 {
+            if id < 0x1F {
+                return Err(nom::Err::Failure(Error::from_error_kind(
+                    start,
+                    ErrorKind::Verify,
+                )));
+            }
             return Ok((i, id));
         }
     }
@@ -228,13 +242,39 @@ mod test {
             parse_tag(&[0x9F, 0x81][..]),
             Err(nom::Err::Incomplete(_))
         ));
-        let mut too_large = vec![0x9F];
-        too_large.extend([0xFF; 10]);
-        too_large.extend([0x7F, 0x00]);
+        // u64::MAX + 1: a one followed by 64 zero bits.
+        let mut too_large = vec![0x9F, 0x82];
+        too_large.extend([0x80; 8]);
+        too_large.extend([0x00, 0x00]);
         assert!(matches!(
             parse_tag(&too_large[..]),
-            Err(nom::Err::Failure(_))
+            Err(nom::Err::Failure(Error {
+                code: ErrorKind::TooLarge,
+                ..
+            }))
         ));
+    }
+
+    #[test]
+    fn test_high_tag_number_invalid_form() {
+        // Tag number 30 in the high-tag-number form, a leading zero digit
+        // for tag numbers 0 and 31.
+        for bytes in [
+            &[0x9F, 0x1E, 0x00][..],
+            &[0x9F, 0x00, 0x00][..],
+            &[0x9F, 0x80, 0x1F, 0x00][..],
+        ] {
+            assert!(
+                matches!(
+                    parse_tag(bytes),
+                    Err(nom::Err::Failure(Error {
+                        code: ErrorKind::Verify,
+                        ..
+                    }))
+                ),
+                "{bytes:02x?}"
+            );
+        }
     }
 
     #[test]
