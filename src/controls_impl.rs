@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use lber::common::TagClass;
 use lber::structure::{PL, StructureTag};
 use lber::structures::{ASNTag, Boolean, OctetString, Sequence, Tag};
 use lber::universal::Types;
@@ -214,23 +215,37 @@ pub fn parse_controls(t: StructureTag) -> Vec<Control> {
                 .expect("octet string"),
         )
         .expect("control type");
-        let next = components.next();
-        let (crit, maybe_val) = match next {
-            None => (false, None),
-            Some(c) => match c {
-                StructureTag {
-                    id, ref payload, ..
-                } if id == Types::Boolean as u64 => match *payload {
-                    PL::P(ref v) => (v[0] != 0, components.next()),
+        // Control ::= SEQUENCE { controlType, criticality BOOLEAN DEFAULT FALSE,
+        //                        controlValue OCTET STRING OPTIONAL }
+        //
+        // Trailing components with unrecognized tags are ignored (RFC 4511, Section 4).
+        let mut next = components.next();
+        let crit = match next {
+            Some(StructureTag {
+                class: TagClass::Universal,
+                id,
+                ref payload,
+            }) if id == Types::Boolean as u64 => {
+                let crit = match *payload {
+                    PL::P(ref v) => v[0] != 0,
                     PL::C(_) => panic!("decoding error"),
-                },
-                StructureTag { id, .. } if id == Types::OctetString as u64 => {
-                    (false, Some(c.clone()))
-                }
-                _ => panic!("decoding error"),
-            },
+                };
+                next = components.next();
+                crit
+            }
+            _ => false,
         };
-        let val = maybe_val.map(|v| v.expect_primitive().expect("octet string"));
+        let val = match next {
+            Some(
+                c @ StructureTag {
+                    class: TagClass::Universal,
+                    ..
+                },
+            ) if c.id == Types::OctetString as u64 => {
+                Some(c.expect_primitive().expect("octet string"))
+            }
+            _ => None,
+        };
         let known_type = CONTROLS.get(&*ctype).copied();
         ctrls.push(Control(known_type, RawControl { ctype, crit, val }));
     }
